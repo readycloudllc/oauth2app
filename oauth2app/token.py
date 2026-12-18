@@ -9,7 +9,8 @@ try:
 except ImportError:
     import json
 import re
-from base64 import b64encode
+from base64 import b64decode, b64encode
+from binascii import Error as Base64Error
 from hmac import compare_digest
 from urllib.parse import urlsplit
 from django.http import HttpResponse
@@ -221,6 +222,18 @@ class TokenGenerator(object):
                 "password",
                 "client_credentials"]:
             raise UnsupportedGrantType('No grant type: %s' % self.grant_type)
+        if self.client_id is None and 'HTTP_AUTHORIZATION' in self.request.META:
+            parts = self.request.META['HTTP_AUTHORIZATION'].split()
+            if len(parts) != 2 or parts[0].lower() != 'basic':
+                raise InvalidClient('Client authentication failed.')
+            try:
+                decoded = b64decode(parts[1], validate=True).decode('utf-8')
+            except (Base64Error, ValueError, UnicodeError):
+                raise InvalidClient('Client authentication failed.')
+            key, separator, _ = decoded.partition(':')
+            if not separator or not key:
+                raise InvalidClient('Client authentication failed.')
+            self.client_id = key
         if self.client_id is None:
             raise InvalidClient('Client authentication failed.')
         try:
@@ -266,8 +279,12 @@ class TokenGenerator(object):
         try:
             parts = urlsplit(uri)
             _ = parts.port  # Validate the port, if present.
-            return parts.scheme.lower() in ('http', 'https') and bool(parts.hostname)
-        except ValueError:
+            uri.encode('utf-8')
+            if parts.hostname:
+                parts.hostname.encode('idna')
+            return (parts.scheme.lower() in ('http', 'https') and bool(parts.hostname)
+                    and parts.username is None and parts.password is None and not parts.fragment)
+        except (ValueError, UnicodeError):
             return False
 
     def _validate_access_credentials(self, require_basic=False):
