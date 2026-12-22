@@ -1,7 +1,5 @@
 import base64
 import json
-from unittest.mock import patch
-
 from django.contrib.auth import get_user_model
 from django.test import RequestFactory, TestCase
 
@@ -62,18 +60,18 @@ class TokenSecurityTestCase(TestCase):
         self.assertEqual(response.status_code, 401)
         self.assertEqual(json.loads(response.content)['error'], 'invalid_client')
 
-    def test_malformed_basic__for_password_and_client_credentials__should_return_invalid_client(self):
-        for grant in ('password', 'client_credentials'):
-            for header in ('', ' ', 'Basic', 'Basic ', 'Basic invalid', 'Basic a b', 'Bearer abc', 'Basic é'):
-                with self.subTest(grant=grant, header=header):
-                    response = self.post_token({'grant_type': grant, 'client_id': self.client_app.key,
-                                                'username': 'oauth-test', 'password': 'password'}, header)
-                    self.assertEqual(response.status_code, 401)
-                    self.assertEqual(json.loads(response.content)['error'], 'invalid_client')
+    def test_malformed_basic__should_return_invalid_client_with_challenge(self):
+        for header in ('Basic', 'Basic ', 'Basic invalid', 'Basic a b', 'Bearer abc', 'Basic é'):
+            with self.subTest(header=header):
+                response = self.post_token({'grant_type': 'client_credentials'}, header)
+                self.assertEqual(response.status_code, 401)
+                self.assertEqual(json.loads(response.content)['error'], 'invalid_client')
+                if header.lower().startswith('basic '):
+                    self.assertEqual(response['WWW-Authenticate'], 'Basic realm="oauth2app"')
 
     def test_missing_and_incorrect_credentials__should_return_invalid_client(self):
         for secret in (None, '', 'wrong'):
-            for grant in ('password', 'client_credentials'):
+            for grant in ('client_credentials',):
                 with self.subTest(grant=grant, secret=secret):
                     data = {'grant_type': grant, 'client_id': self.client_app.key,
                             'username': 'oauth-test', 'password': 'password'}
@@ -93,19 +91,32 @@ class TokenSecurityTestCase(TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(AccessToken.objects.get(token=json.loads(response.content)['access_token']).client, self.client_app)
 
-    @patch('oauth2app.oauth2app.token.authenticate')
-    def test_valid_basic__for_password_grant__should_issue_token(self, authenticate):
-        authenticate.return_value = self.user
-        response = self.post_token({'grant_type': 'password', 'client_id': self.client_app.key,
-                                    'username': self.user.username, 'password': 'password'}, self.basic())
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(AccessToken.objects.get(token=json.loads(response.content)['access_token']).user, self.user)
-
-    def test_password_grant__with_body_secret_only__should_require_basic(self):
+    def test_password_grant__should_be_unsupported_without_issuing_token(self):
         response = self.post_token({'grant_type': 'password', **self.credentials,
                                     'username': self.user.username, 'password': 'password'})
-        self.assertEqual(response.status_code, 401)
-        self.assertEqual(json.loads(response.content)['error'], 'invalid_client')
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(json.loads(response.content)['error'], 'unsupported_grant_type')
+        self.assertEqual(AccessToken.objects.count(), 0)
+
+    def test_basic_credentials__should_decode_form_encoded_client_id_and_secret(self):
+        self.client_app.key = 'client+key'
+        self.client_app.secret = 'secret+value'
+        self.client_app.save()
+        self.client_app.refresh_from_db()
+        response = self.post_token({'grant_type': 'client_credentials'}, self.basic('client%2Bkey', 'secret%2Bvalue'))
+        self.assertEqual(response.status_code, 200)
+
+    def test_basic_with_body_secret__should_reject_ambiguous_authentication(self):
+        response = self.post_token({'grant_type': 'client_credentials', 'client_id': self.client_app.key,
+                                    'client_secret': self.client_app.secret}, self.basic())
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(json.loads(response.content)['error'], 'invalid_request')
+
+    def test_token_request__get_query_credentials__should_not_issue_token(self):
+        request = self.factory.get('/token', {'grant_type': 'client_credentials', **self.credentials})
+        response = TokenGenerator()(request)
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(AccessToken.objects.count(), 0)
 
     def test_client_credentials__without_redirect_uri__should_issue_token(self):
         self.client_app.redirect_uris = []
@@ -144,6 +155,18 @@ class TokenSecurityTestCase(TestCase):
         self.assertEqual(response.status_code, 200)
         token.refresh_from_db()
         self.assertNotEqual(token.refresh_token, previous_refresh_token)
+
+    def test_refresh_token__with_existing_scope__should_update_scope(self):
+        from oauth2app.oauth2app.models import AccessRange
+        first = AccessRange.objects.create(key='first', name='First')
+        second = AccessRange.objects.create(key='second', name='Second')
+        token = AccessToken.objects.create(client=self.client_app, user=self.user)
+        token.scope.add(first)
+        response = self.post_token({'grant_type': 'refresh_token', **self.credentials,
+                                    'refresh_token': token.refresh_token, 'scope': 'first'})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(set(token.scope.values_list('key', flat=True)), {'first'})
+        self.assertNotIn(second.key, token.scope.values_list('key', flat=True))
 
     def test_refresh_token__for_another_client__should_not_refresh(self):
         other = Client.objects.create(name='Other', user=self.user, redirect_uris=[])
