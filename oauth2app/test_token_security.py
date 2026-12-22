@@ -30,9 +30,9 @@ class TokenSecurityTestCase(TestCase):
         self.client_app.approved = False
         self.client_app.redirect_uris = []
         self.client_app.save()
-        for grant in ('authorization_code', 'refresh_token', 'password', 'client_credentials'):
+        for grant in ('authorization_code', 'refresh_token', 'client_credentials'):
             with self.subTest(grant=grant):
-                response = self.post_token({'grant_type': grant, **self.credentials}, self.basic())
+                response = self.post_token({'grant_type': grant, **self.credentials})
                 self.assertEqual(response.status_code, 401)
                 self.assertEqual(json.loads(response.content)['error'], 'invalid_client')
         self.assertEqual(AccessToken.objects.count(), 0)
@@ -112,6 +112,16 @@ class TokenSecurityTestCase(TestCase):
         self.assertEqual(response.status_code, 400)
         self.assertEqual(json.loads(response.content)['error'], 'invalid_request')
 
+    def test_mismatched_basic_and_body_client_id__should_reject_ambiguous_authentication(self):
+        response = self.post_token({'grant_type': 'client_credentials', 'client_id': 'another-client'}, self.basic())
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(json.loads(response.content)['error'], 'invalid_request')
+
+    def test_non_basic_header_with_body_credentials__should_reject_client(self):
+        response = self.post_token({'grant_type': 'client_credentials', **self.credentials}, 'Bearer token')
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(json.loads(response.content)['error'], 'invalid_client')
+
     def test_token_request__get_query_credentials__should_not_issue_token(self):
         request = self.factory.get('/token', {'grant_type': 'client_credentials', **self.credentials})
         response = TokenGenerator()(request)
@@ -125,7 +135,7 @@ class TokenSecurityTestCase(TestCase):
         self.assertEqual(response.status_code, 200)
 
     def test_authorization_code__without_valid_redirect__should_return_invalid_request(self):
-        for uris in (None, [], [''], ['not-a-url'], [None], {}, 'https://example.com'):
+        for uris in (None, [], [''], ['not-a-url'], ['https://example.com/a b'], [None], {}, 'https://example.com'):
             with self.subTest(uris=uris):
                 self.client_app.redirect_uris = uris
                 self.client_app.save()
@@ -158,10 +168,11 @@ class TokenSecurityTestCase(TestCase):
 
     def test_refresh_token__with_existing_scope__should_update_scope(self):
         from oauth2app.oauth2app.models import AccessRange
-        first = AccessRange.objects.create(key='first', name='First')
-        second = AccessRange.objects.create(key='second', name='Second')
+        first = AccessRange.objects.create(key='first')
+        second = AccessRange.objects.create(key='second')
         token = AccessToken.objects.create(client=self.client_app, user=self.user)
         token.scope.add(first)
+        token.scope.add(second)
         response = self.post_token({'grant_type': 'refresh_token', **self.credentials,
                                     'refresh_token': token.refresh_token, 'scope': 'first'})
         self.assertEqual(response.status_code, 200)

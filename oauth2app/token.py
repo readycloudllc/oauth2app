@@ -289,7 +289,7 @@ class TokenGenerator(object):
 
     @staticmethod
     def _is_valid_redirect_uri(uri):
-        if not isinstance(uri, str) or not uri or any(not c.isprintable() for c in uri):
+        if not isinstance(uri, str) or not uri or any(c.isspace() or not c.isprintable() for c in uri):
             return False
         try:
             parts = urlsplit(uri)
