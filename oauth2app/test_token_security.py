@@ -52,6 +52,15 @@ class TokenSecurityTestCase(TestCase):
         self.assertEqual(response.status_code, 401)
         self.assertIn(b'invalid_client', response.content)
 
+    def test_invalid_basic_credentials__with_callback__should_return_basic_challenge(self):
+        response = self.post_token(
+            {'grant_type': 'client_credentials', 'callback': 'callback'},
+            self.basic(secret='wrong'),
+        )
+
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(response['WWW-Authenticate'], 'Basic realm="oauth2app"')
+
     def test_bad_client_credentials__should_fail_before_redirect_and_scope_validation(self):
         self.client_app.redirect_uris = []
         self.client_app.save()
@@ -126,6 +135,18 @@ class TokenSecurityTestCase(TestCase):
         request = self.factory.get('/token', {'grant_type': 'client_credentials', **self.credentials})
         response = TokenGenerator()(request)
         self.assertEqual(response.status_code, 400)
+        self.assertEqual(AccessToken.objects.count(), 0)
+
+    def test_token_request__using_head__should_require_post_without_issuing_token(self):
+        request = self.factory.head('/token')
+
+        response = TokenGenerator()(request)
+
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(json.loads(response.content), {
+            'error': 'invalid_request',
+            'error_description': 'Token requests must use POST.',
+        })
         self.assertEqual(AccessToken.objects.count(), 0)
 
     def test_client_credentials__without_redirect_uri__should_issue_token(self):
