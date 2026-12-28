@@ -4,14 +4,15 @@
 """OAuth 2.0 Token Generation"""
 from six import text_type
 
-from oauth2app.oauth2app.authorize import MissingRedirectURI
-
 try:
     import simplejson as json
 except ImportError:
     import json
 import re
-from base64 import b64encode
+from base64 import b64decode, b64encode
+from binascii import Error as Base64Error
+from hmac import compare_digest
+from urllib.parse import unquote_plus, urlsplit
 from django.http import HttpResponse
 from django.contrib.auth import authenticate
 from django.views.decorators.csrf import csrf_exempt
@@ -20,7 +21,6 @@ from .consts import ACCESS_TOKEN_EXPIRATION, REFRESH_TOKEN_LENGTH
 from .consts import AUTHENTICATION_METHOD, MAC, BEARER, MAC_KEY_LENGTH
 from .consts import REFRESHABLE
 from .lib.uri import normalize
-from .lib.request import get_from_request_data
 from .models import Client, AccessRange, Code, AccessToken, TimestampGenerator
 from .models import KeyGenerator
 
@@ -148,7 +148,13 @@ class TokenGenerator(object):
         * *request:* Django HttpRequest object.
 
         """
-        if data:
+        if request.method != 'POST':
+            self.request = request
+            self.callback = None
+            self.error = InvalidRequest('Token requests must use POST.')
+            return self.error_response()
+
+        if data is not None:
             self.grant_type = data.get('grant_type')
             self.client_id = data.get('client_id')
             self.client_secret = data.get('client_secret')
@@ -169,25 +175,25 @@ class TokenGenerator(object):
             # Optional json callback
             self.callback = data.get('callback')
         else:
-            self.grant_type = get_from_request_data(request, 'grant_type')
-            self.client_id = get_from_request_data(request, 'client_id')
+            self.grant_type = request.POST.get('grant_type')
+            self.client_id = request.POST.get('client_id')
             self.client_secret = request.POST.get('client_secret')
-            self.scope = get_from_request_data(request, 'scope')
+            self.scope = request.POST.get('scope')
 
             # authorization_code, see 4.1.3.  Access Token Request
             if code_key:
                 self.code_key = code_key
             else:
-                self.code_key = get_from_request_data(request, 'code')
-            self.redirect_uri = get_from_request_data(request, 'redirect_uri')
+                self.code_key = request.POST.get('code')
+            self.redirect_uri = request.POST.get('redirect_uri')
             # refresh_token, see 6.  Refreshing an Access Token
-            self.refresh_token = get_from_request_data(request, 'refresh_token')
+            self.refresh_token = request.POST.get('refresh_token')
             # password, see 4.3.2. Access Token Request
-            self.email = get_from_request_data(request, 'email')
-            self.username = get_from_request_data(request, 'username')
-            self.password = get_from_request_data(request, 'password')
+            self.email = request.POST.get('email')
+            self.username = request.POST.get('username')
+            self.password = request.POST.get('password')
             # Optional json callback
-            self.callback = get_from_request_data(request, 'callback')
+            self.callback = request.POST.get('callback')
 
         if self.scope is not None:
             self.scope = set(self.scope.split())
@@ -218,22 +224,51 @@ class TokenGenerator(object):
         if self.grant_type not in [
                 "authorization_code",
                 "refresh_token",
-                "password",
                 "client_credentials"]:
             raise UnsupportedGrantType('No grant type: %s' % self.grant_type)
+        authorization = self.request.META.get('HTTP_AUTHORIZATION')
+        if authorization is not None:
+            parts = authorization.split()
+            if len(parts) != 2 or parts[0].lower() != 'basic':
+                raise InvalidClient('Client authentication failed.')
+            try:
+                decoded = b64decode(parts[1], validate=True).decode('utf-8')
+            except (Base64Error, ValueError, UnicodeError):
+                raise InvalidClient('Client authentication failed.')
+            key, separator, secret = decoded.partition(':')
+            if not separator or not key:
+                raise InvalidClient('Client authentication failed.')
+            try:
+                key = unquote_plus(key, encoding='utf-8', errors='strict')
+                secret = unquote_plus(secret, encoding='utf-8', errors='strict')
+            except (UnicodeError, ValueError):
+                raise InvalidClient('Client authentication failed.')
+            if self.client_id is not None and self.client_id != key:
+                raise InvalidRequest('Multiple client authentication mechanisms provided.')
+            if self.client_secret is not None:
+                raise InvalidRequest('Multiple client authentication mechanisms provided.')
+            self.client_id = key
+            self._basic_secret = secret
         if self.client_id is None:
-            raise InvalidRequest('No client_id')
+            raise InvalidClient('Client authentication failed.')
         try:
             self.client = Client.objects.get(key=self.client_id)
         except Client.DoesNotExist:
-            raise InvalidClient("client_id %s doesn't exist" % self.client_id)
+            raise InvalidClient('Client authentication failed.')
 
-        # Check/Set redirect uri
-        if self.redirect_uri is None:
-            if self.client.redirect_uris is None:
-                raise MissingRedirectURI("No redirect_uri provided or registered.")
-            else:
-                self.redirect_uri = self.client.redirect_uris[0]
+        if not self.client.approved:
+            raise InvalidClient('Client authentication failed.')
+        self._validate_access_credentials()
+
+        # Only authorization code exchanges require a redirect URI.
+        if self.grant_type == 'authorization_code':
+            if self.redirect_uri is None:
+                uris = self.client.redirect_uris
+                if not isinstance(uris, list) or not uris:
+                    raise InvalidRequest('No redirect_uri provided or registered.')
+                self.redirect_uri = uris[0]
+            if not self._is_valid_redirect_uri(self.redirect_uri):
+                raise InvalidRequest('Invalid redirect_uri.')
         # Scope
         if self.scope is not None:
             access_ranges = AccessRange.objects.filter(key__in=self.scope)
@@ -252,39 +287,53 @@ class TokenGenerator(object):
         else:
             raise UnsupportedGrantType('Unable to validate grant type.')
 
+    @staticmethod
+    def _is_valid_redirect_uri(uri):
+        if not isinstance(uri, str) or not uri or any(c.isspace() or not c.isprintable() for c in uri):
+            return False
+        try:
+            parts = urlsplit(uri)
+            _ = parts.port  # Validate the port, if present.
+            uri.encode('utf-8')
+            if parts.hostname:
+                parts.hostname.encode('idna')
+            return (parts.scheme.lower() in ('http', 'https') and bool(parts.hostname)
+                    and parts.username is None and parts.password is None and not parts.fragment)
+        except (ValueError, UnicodeError):
+            return False
+
     def _validate_access_credentials(self):
         """Validate the request's access credentials."""
-        if self.client_secret is None and "HTTP_AUTHORIZATION" in self.request.META:
-            authorization = self.request.META["HTTP_AUTHORIZATION"]
-            auth_type, auth_value = authorization.split()[0:2]
-            if auth_type.lower() == "basic":
-                credentials = "%s:%s" % (self.client.key, self.client.secret)
-                if auth_value != b64encode(credentials):
-                    raise InvalidClient('Client authentication failed.')
-            else:
+        authorization = self.request.META.get('HTTP_AUTHORIZATION')
+        if authorization is not None:
+            if not compare_digest(self._basic_secret.encode('utf-8'), self.client.secret.encode('utf-8')):
                 raise InvalidClient('Client authentication failed.')
-        elif self.client_secret != self.client.secret:
+        elif not isinstance(self.client_secret, str) or not compare_digest(
+            self.client_secret.encode('utf-8'), self.client.secret.encode('utf-8')
+        ):
             raise InvalidClient('Client authentication failed.')
 
     def _validate_client_credentials(self):
         """Validate a client_credentials request."""
-        self._validate_access_credentials()
 
     def _validate_authorization_code(self):
         """Validate an authorization_code request."""
         if self.code_key is None:
             raise InvalidRequest('No code_key provided')
-        self._validate_access_credentials()
         try:
             self.code = Code.objects.get(key=self.code_key)
         except Code.DoesNotExist:
             raise InvalidRequest('No such code: %s' % self.code_key)
+        if self.code.client_id != self.client.pk:
+            raise InvalidGrant('Authorization code was issued to another client.')
         now = TimestampGenerator()()
         if self.code.expire < now:
             raise InvalidGrant("Provided code is expired")
         self.scope = set([x.key for x in self.code.scope.all()])
         if self.redirect_uri is None:
             raise InvalidRequest('No redirect_uri')
+        if not self._is_valid_redirect_uri(self.code.redirect_uri):
+            raise InvalidGrant('Invalid authorization code redirect_uri.')
         if normalize(self.redirect_uri) != normalize(self.code.redirect_uri):
             raise InvalidRequest("redirect_uri doesn't match")
         if not absolute_http_url_re.match(self.redirect_uri):
@@ -308,17 +357,6 @@ class TokenGenerator(object):
                 if len(new_scope) > 0:
                     raise InvalidScope(
                         "Invalid scope request: %s" % ', '.join(new_scope))
-        if "HTTP_AUTHORIZATION" in self.request.META:
-            authorization = self.request.META["HTTP_AUTHORIZATION"]
-            auth_type, auth_value = authorization.split()[0:2]
-            if auth_type.lower() == "basic":
-                credentials = "%s:%s" % (self.client.key, self.client.secret)
-                if auth_value != b64encode(credentials):
-                    raise InvalidClient('Client authentication failed.')
-            else:
-                raise InvalidClient('Client authentication failed.')
-        else:
-            raise InvalidClient('Client authentication failed.')
         if self.username is not None:
             user = authenticate(username=self.username, password=self.password)
         else:
@@ -340,7 +378,8 @@ class TokenGenerator(object):
         except AccessToken.DoesNotExist:
             raise InvalidRequest('No such refresh token: %s' % self.refresh_token)
 
-        self._validate_access_credentials()
+        if self.access_token.client_id != self.client.pk:
+            raise InvalidGrant('Refresh token was issued to another client.')
         if not self.access_token.refreshable:
             raise InvalidGrant("Access token is not refreshable.")
         if self.scope is not None:
@@ -362,15 +401,21 @@ class TokenGenerator(object):
         json_data = json.dumps(data)
         if self.callback is not None:
             json_data = "%s(%s);" % (self.callback, json_data)
-            return HttpResponse(
+            response = HttpResponse(
                 content=json_data,
-                content_type='application/json')
+                content_type='application/json',
+                status=401 if isinstance(self.error, InvalidClient) else 400)
+            if isinstance(self.error, InvalidClient) and self.request.META.get('HTTP_AUTHORIZATION', '').lower().split(maxsplit=1)[:1] == ['basic']:
+                response['WWW-Authenticate'] = 'Basic realm="oauth2app"'
+            return response
         else:
             response = HttpResponse(
                 content=json_data,
                 content_type='application/json')
             if isinstance(self.error, InvalidClient):
                 response.status_code = 401
+                if self.request.META.get('HTTP_AUTHORIZATION', '').lower().split(maxsplit=1)[:1] == ['basic']:
+                    response['WWW-Authenticate'] = 'Basic realm="oauth2app"'
             else:
                 response.status_code = 400
             return response
@@ -441,7 +486,7 @@ class TokenGenerator(object):
         self.access_token.refresh_token = KeyGenerator(REFRESH_TOKEN_LENGTH)()
         self.access_token.expire = TimestampGenerator(ACCESS_TOKEN_EXPIRATION)()
         if self.scope:
-            self.access_token.scope = AccessRange.objects.filter(key__in=self.scope)
+            self.access_token.scope.set(AccessRange.objects.filter(key__in=self.scope))
         elif not self.access_token.scope.exists():
             self.access_token.scope.set([])
         self.access_token.save()
